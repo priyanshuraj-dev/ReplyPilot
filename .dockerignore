@@ -1,0 +1,10 @@
+**/node_modules
+**/.env*
+**/.venv
+**/logs
+.git
+ai-service
+rag
+worker
+*.pdf
+*.md
