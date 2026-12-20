@@ -56,7 +56,7 @@ export async function getValidYoutubeToken(userId) {
         const newAccessToken = credentials.access_token;
         const newExpiresAt =
           credentials.expiry_date ?? Date.now() + 60 * 60 * 1000;
-        const ttlSeconds = Math.floor((newExpiresAt - Date.now()) / 1000);
+        const ttlSeconds = Math.max(1, Math.floor((newExpiresAt - Date.now()) / 1000));
 
         await redis.set(keys.ytAccessToken(userId), newAccessToken, {
           EX: ttlSeconds,
@@ -72,7 +72,11 @@ export async function getValidYoutubeToken(userId) {
   });
 
   ongoingRefreshPromises.set(userId, refreshPromise);
-  refreshPromise.finally(() => ongoingRefreshPromises.delete(userId));
+  refreshPromise
+    .catch((err) => {
+      logger.debug(`Background refresh promise rejected for user ${userId}`, { reason: err.message });
+    })
+    .finally(() => ongoingRefreshPromises.delete(userId));
 
   return await refreshPromise;
 }

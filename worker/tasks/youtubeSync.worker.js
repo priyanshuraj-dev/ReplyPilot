@@ -107,7 +107,7 @@ const youtubeSyncWorker = new Worker(
       throw error;
     }
   },
-  { connection: bullConnection }
+  { connection: bullConnection, prefix: env.REDIS_BULL_PREFIX }
 );
 
 youtubeSyncWorker.on('completed', (job) => {

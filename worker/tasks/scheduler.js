@@ -1,13 +1,20 @@
 import { Queue, Worker } from 'bullmq';
+import { env } from '../config/env.js';
 import { bullConnection } from '../config/redis.js';
 import User from '../models/User.models.js';
 import logger from '../utils/logger.js';
 
 // The queue where we execute the specific channel sync
-export const youtubeSyncQueue = new Queue('youtube-sync-queue', { connection: bullConnection });
+export const youtubeSyncQueue = new Queue('youtube-sync-queue', {
+  connection: bullConnection,
+  prefix: env.REDIS_BULL_PREFIX,
+});
 
 // The queue specifically for the master dispatcher
-const dailySchedulerQueue = new Queue('daily-scheduler-queue', { connection: bullConnection });
+const dailySchedulerQueue = new Queue('daily-scheduler-queue', {
+  connection: bullConnection,
+  prefix: env.REDIS_BULL_PREFIX,
+});
 
 // The worker that intercepts the daily trigger and distributes tasks to `youtube-sync-queue`
 export const schedulerWorker = new Worker(
@@ -40,7 +47,7 @@ export const schedulerWorker = new Worker(
       throw error;
     }
   },
-  { connection: bullConnection }
+  { connection: bullConnection, prefix: env.REDIS_BULL_PREFIX }
 );
 
 schedulerWorker.on('failed', (job, err) => {
