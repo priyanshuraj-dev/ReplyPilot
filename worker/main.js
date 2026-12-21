@@ -2,7 +2,7 @@ import { connectdb, disconnectdb } from "./config/db.js";
 import logger from "./utils/logger.js";
 import workers from "./tasks/index.js";
 import { initScheduler, schedulerWorker } from "./tasks/scheduler.js";
-
+import { createServer } from "node:http";
 const MAX_RETRY_DELAY_MS = 60_000;   // cap at 60 seconds
 const INITIAL_RETRY_DELAY_MS = 5_000; // start at 5 seconds
 
@@ -51,7 +51,12 @@ const shutdown = async (signal) => {
         // 2. Disconnect from database
         await disconnectdb();
         logger.info("Database connection closed.");
-
+        await new Promise((resolve, reject) => {
+            server.close((error) => {
+                if (error) reject(error);
+                else resolve();
+            });
+        });
         process.exit(0);
     } catch (error) {
         logger.error("Error during graceful shutdown:", error.message);
@@ -62,6 +67,26 @@ const shutdown = async (signal) => {
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 
+
+const PORT = process.env.PORT || 10000;
+
+const server = createServer((req, res) => {
+    if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+            status: "ok",
+            service: "replypilot-worker"
+        }));
+        return;
+    }
+
+    res.writeHead(404);
+    res.end("Not Found");
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+    logger.info(`Worker health server listening on port ${PORT}`);
+});
 // Start the service
 startWorker();
 
