@@ -20,3 +20,4 @@ pyproject.toml
 Dockerfile
 .dockerignore
 app/models/*.ipynb
+app/model_files/

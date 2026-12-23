@@ -20,11 +20,10 @@ async def classify(input: CommentIn) -> CommentOut:
         return result
 
     except RuntimeError as e:
-        # Model not loaded
-        logger.error(f"[classify] Model not ready: {e}")
+        logger.error(f"[classify] Classifier unavailable: {e}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Classifier model is not loaded. Check startup logs.",
+            detail="Intent classifier is unavailable. Check GROQ_API_KEY and provider availability.",
         )
     except Exception as e:
         logger.error(f"[classify] Unexpected error for comment {input.comment_id}: {e}")
@@ -55,10 +54,10 @@ async def classify_batch(input: BatchCommentIn):
         }
 
     except RuntimeError as e:
-        logger.error(f"[classify_batch] Model not ready: {e}")
+        logger.error(f"[classify_batch] Classifier unavailable: {e}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Classifier model is not loaded. Check startup logs.",
+            detail="Intent classifier is unavailable. Check GROQ_API_KEY and provider availability.",
         )
     except Exception as e:
         logger.error(f"[classify_batch] Unexpected error: {e}")

@@ -4,67 +4,177 @@ app/services/classify_service.py
 Full classification pipeline:
   1. SpamGatekeeper (4-layer fast filter)
   2. Language detection
-  3. ML intent classification (English only)
+  3. Groq LLM intent classification (English only)
   4. Routing decision
 """
 
-from transformers import pipeline as hf_pipeline
+import json
+import math
 import os
+from typing import Literal
+
+from openai import AsyncOpenAI
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
 from app.core.config import get_settings
-
-from app.schemas.comment import CommentIn
-from app.services.spam_gatekeeper import gatekeeper
-from app.services.language_detector import detect_language
 from app.core.logging import get_logger
+from app.schemas.comment import CommentIn
+from app.services.language_detector import detect_language
+from app.services.spam_gatekeeper import gatekeeper
 
+settings = get_settings()
 logger = get_logger(__name__)
 
-# ── Load the fine-tuned intent classifier once (singleton) ────────────────────
-HF_REPO_ID = get_settings().HF_REPO_ID
-HF_CLASSIFIER_TOKEN = get_settings().HF_CLASSIFIER_TOKEN or None
+ALLOWED_INTENTS = ("spam", "praise", "criticism", "neutral", "question")
+REQUIRED_INTENT_SET = frozenset(ALLOWED_INTENTS)
+CLASSIFIER_TIMEOUT_SECONDS = 15.0
 
-if HF_REPO_ID:
-    MODEL_PATH = HF_REPO_ID
-    logger.info("Using Hugging Face model", repo_id=HF_REPO_ID)
-else:
-    MODEL_PATH = os.path.join(os.path.dirname(__file__), "../model_files")
-    logger.info("Using local model", model_path=MODEL_PATH)
+_groq_key = (
+    getattr(settings, "GROQ_API_KEY", "")
+    or os.getenv("GROQ_API_KEY", "")
+).strip("\"'")
 
-try:
-    classifier = hf_pipeline(
-        "text-classification", 
-        model=MODEL_PATH, 
-        tokenizer=MODEL_PATH,
-        token=HF_CLASSIFIER_TOKEN
+CLASSIFIER_MODEL_NAME = (
+    getattr(settings, "CLASSIFIER_MODEL_NAME", "")
+    or os.getenv("CLASSIFIER_MODEL_NAME", "openai/gpt-oss-20b")
+).strip("\"'")
+
+classifier_client: AsyncOpenAI | None = (
+    AsyncOpenAI(
+        base_url="https://api.groq.com/openai/v1",
+        api_key=_groq_key,
+        timeout=CLASSIFIER_TIMEOUT_SECONDS,
     )
-    logger.info("Intent classifier loaded successfully", model_path=MODEL_PATH)
-except Exception as e:
-    classifier = None
-    logger.error("Could not load intent classifier", error=str(e))
+    if _groq_key
+    else None
+)
 
-ALLOWED_INTENTS = ["spam", "praise", "criticism", "neutral", "question"]
+if classifier_client:
+    logger.info("Configured Groq classifier client", model=CLASSIFIER_MODEL_NAME)
+else:
+    logger.warning("GROQ_API_KEY is not configured; intent classification unavailable")
+
+_CLASSIFIER_SYSTEM_PROMPT = (
+    "You are a YouTube comment intent classifier. "
+    "Classify the comment across exactly these 5 labels: "
+    "question, praise, criticism, neutral, spam.\n"
+    "Return ONLY a JSON object with a single key \"intents\" containing a list of 5 objects, "
+    "one for each label, with \"label\" and \"confidence\" (a number from 0.0 to 1.0).\n"
+    "Example:\n"
+    "{\n"
+    "  \"intents\": [\n"
+    "    {\"label\": \"question\", \"confidence\": 0.92},\n"
+    "    {\"label\": \"praise\", \"confidence\": 0.08},\n"
+    "    {\"label\": \"criticism\", \"confidence\": 0.00},\n"
+    "    {\"label\": \"neutral\", \"confidence\": 0.00},\n"
+    "    {\"label\": \"spam\", \"confidence\": 0.00}\n"
+    "  ]\n"
+    "}\n"
+    "Rules:\n"
+    "- Include all 5 labels exactly once (no missing, extra, or duplicate labels).\n"
+    "- Each confidence must be a finite number between 0.0 and 1.0."
+)
 
 
-def _run_ml_classifier(text: str) -> dict:
-    """Run the ML classifier and return structured intent data."""
-    if classifier:
-        results = classifier(text, top_k=None)
-        intents = [
-            {"label": r["label"].lower(), "confidence": round(r["score"], 4)}
-            for r in results
-            if r["label"].lower() in ALLOWED_INTENTS
-        ]
-    else:
-        raise RuntimeError("Intent classifier unavailable")
+class _LLMIntentItem(BaseModel):
+    label: Literal["spam", "praise", "criticism", "neutral", "question"]
+    confidence: float = Field(..., ge=0.0, le=1.0)
 
+    @field_validator("label", mode="before")
+    @classmethod
+    def _normalize_label(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _reject_bool_and_non_finite(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("confidence must be a number, not bool")
+        num = float(value)  # raises TypeError/ValueError on invalid values
+        if not math.isfinite(num):
+            raise ValueError("confidence must be finite")
+        return num
+
+
+class _LLMClassificationResponse(BaseModel):
+    intents: list[_LLMIntentItem]
+
+    @field_validator("intents")
+    @classmethod
+    def _validate_exact_five_labels(cls, items: list[_LLMIntentItem]) -> list[_LLMIntentItem]:
+        labels = [item.label for item in items]
+        if len(labels) != len(set(labels)):
+            raise ValueError("Duplicate intent labels in classifier response")
+        label_set = set(labels)
+        missing = REQUIRED_INTENT_SET - label_set
+        if missing:
+            raise ValueError(f"Missing intent labels in classifier response: {sorted(missing)}")
+        return items
+
+
+def _parse_and_validate_intents(raw_content: str) -> dict:
+    """Parse JSON from the LLM and validate all 5 labels and confidence bounds."""
+    if not raw_content or not raw_content.strip():
+        raise ValueError("Empty classifier response from Groq")
+
+    try:
+        payload = json.loads(raw_content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in classifier response: {exc}") from exc
+
+    try:
+        validated = _LLMClassificationResponse.model_validate(payload)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid classifier response schema: {exc}") from exc
+
+    intents = [
+        {"label": item.label, "confidence": round(float(item.confidence), 4)}
+        for item in validated.intents
+    ]
     intents.sort(key=lambda x: x["confidence"], reverse=True)
-    primary = intents[0] if intents else {"label": "neutral", "confidence": 0.0}
+    primary = intents[0]
 
     return {
         "intent": primary["label"],
         "confidence": primary["confidence"],
         "intents": intents,
     }
+
+
+async def _run_llm_classifier(text: str) -> dict:
+    """Run Groq LLM classification and return validated intent scores."""
+    if classifier_client is None:
+        raise RuntimeError("Classifier unavailable: Configure GROQ_API_KEY")
+
+    try:
+        response = await classifier_client.chat.completions.create(
+            model=CLASSIFIER_MODEL_NAME,
+            messages=[
+                {"role": "system", "content": _CLASSIFIER_SYSTEM_PROMPT},
+                {"role": "user", "content": f"Classify this YouTube comment:\n\n{text}"},
+            ],
+            temperature=0,
+            max_tokens=500,
+            response_format={"type": "json_object"},
+            timeout=CLASSIFIER_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        logger.error("Groq classification request failed", error=str(exc), exc_info=True)
+        raise RuntimeError("Classifier provider failed") from exc
+
+    raw_content = (
+        response.choices[0].message.content
+        if response.choices and response.choices[0].message
+        else ""
+    ) or ""
+
+    try:
+        return _parse_and_validate_intents(raw_content)
+    except ValueError as exc:
+        logger.error("Invalid Groq classification output", error=str(exc))
+        raise RuntimeError(f"Invalid classifier output: {exc}") from exc
 
 
 def _determine_routing(intent: str, is_spam: bool) -> str:
@@ -80,17 +190,18 @@ async def classify_comment(comment: CommentIn) -> dict:
 
     1. SpamGatekeeper: fast structural/pattern checks + Redis dedup
     2. Language detection via langdetect
-    3. ML classification (English only)
+    3. Groq LLM classification (English only)
     4. Routing decision
 
     For non-English comments:
-      - Skip ML classification
+      - Skip LLM classification
       - Return routing="generate" with is_english=False
-      - The generate endpoint will handle RAG + anti-spam prompt for Gemma
+      - The generate endpoint will handle RAG + anti-spam prompt
     """
     # Avoid registering a failed request in Redis as a duplicate on retry.
-    if classifier is None:
-        raise RuntimeError("Intent classifier unavailable")
+    if classifier_client is None:
+        raise RuntimeError("Classifier unavailable: Configure GROQ_API_KEY")
+
     video_id = comment.video_id or ""
 
     # ── Step 1: Spam Gatekeeper ──────────────────────────────────────────────
@@ -117,10 +228,10 @@ async def classify_comment(comment: CommentIn) -> dict:
     # ── Step 2: Language Detection ───────────────────────────────────────────
     language, is_english = detect_language(comment.text)
 
-    # ── Step 3: ML Classification (English only) ─────────────────────────────
+    # ── Step 3: LLM Classification (English only) ────────────────────────────
     if not is_english:
         logger.info(
-            "Non-English comment, skipping ML classification",
+            "Non-English comment, skipping LLM classification",
             comment_id=comment.comment_id,
             language=language,
         )
@@ -136,12 +247,11 @@ async def classify_comment(comment: CommentIn) -> dict:
             "is_english": False,
         }
 
-    # English comment → run the ML classifier
-    intent_data = _run_ml_classifier(comment.text)
+    # English comment → run Groq LLM classifier
+    intent_data = await _run_llm_classifier(comment.text)
     intent = intent_data["intent"]
     intents = intent_data["intents"]
 
-    # Determine spam from ML classifier
     if intent == "spam":
         is_spam = True
         spam_score = max(0.8, intent_data["confidence"])

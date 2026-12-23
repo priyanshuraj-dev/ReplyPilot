@@ -1,5 +1,4 @@
 import os
-os.environ["PYTORCH_JIT"] = "0"
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
@@ -60,10 +59,27 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 @app.get("/health")
 async def health_check():
-    from app.services.classify_service import classifier
-    if classifier is None:
-        return JSONResponse(status_code=503, content={"status": "degraded", "classifier": "unavailable"})
-    return {"status": "ok", "service": "ai-service", "classifier": "ready", "generation_configured": bool(settings.HF_TOKEN or settings.GROQ_API_KEY)}
+    classifier_configured = bool(settings.GROQ_API_KEY.strip())
+    generation_configured = bool(settings.HF_TOKEN.strip() or settings.GROQ_API_KEY.strip())
+    if not classifier_configured:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "service": "ai-service",
+                "classifier": "unconfigured",
+                "generation_configured": generation_configured,
+                "detail": "GROQ_API_KEY is not configured",
+            },
+        )
+    return {
+        "status": "ok",
+        "service": "ai-service",
+        "classifier": "ready",
+        "classifier_provider": "groq",
+        "classifier_model": settings.CLASSIFIER_MODEL_NAME,
+        "generation_configured": generation_configured,
+    }
 
 
 app.include_router(classify_router, prefix="/api/v1", tags=["classify"])

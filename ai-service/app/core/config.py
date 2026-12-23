@@ -20,10 +20,9 @@ class Settings(BaseSettings):
 
     # ── LLM (Groq / HuggingFace) ──────────────────────────────────────────────
     HF_TOKEN: str = ""
-    HF_REPO_ID: str = ""
-    HF_CLASSIFIER_TOKEN: str = ""
     GROQ_API_KEY: str = ""
     LLM_MODEL_NAME: str = "llama-3.1-8b-instant"
+    CLASSIFIER_MODEL_NAME: str = "openai/gpt-oss-20b"
 
     # ── RAG Service ───────────────────────────────────────────────────────────
     RAG_SERVICE_URL: str = "http://localhost:8001"
