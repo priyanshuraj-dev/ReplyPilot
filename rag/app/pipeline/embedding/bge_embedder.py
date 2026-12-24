@@ -87,8 +87,13 @@ class BGEEmbedder(EmbeddingProvider):
                     settings.BGE_MODEL_NAME,
                     device=settings.BGE_DEVICE,
                 )
+                model.max_seq_length = settings.BGE_MAX_SEQUENCE_LENGTH
                 # Validate dimension matches Pinecone config
-                test_vec = model.encode(["test"], normalize_embeddings=True)
+                test_vec = model.encode(
+                    ["test"],
+                    normalize_embeddings=True,
+                    batch_size=1,
+                )
                 actual_dim = test_vec.shape[1]
                 if actual_dim != settings.PINECONE_DIMENSION:
                     raise EmbeddingDimensionMismatchError(

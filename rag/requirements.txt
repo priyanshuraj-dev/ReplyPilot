@@ -27,7 +27,7 @@ pinecone-client==4.1.2
 #   BAAI/bge-large-en-v1.5  → 1024-dim, slower,   English only, better quality
 #   BAAI/bge-m3             → 1024-dim, slowest,  multilingual (use for Hinglish)
 sentence-transformers>=3.1.1
-torch>=2.4.1                       # CPU build — see note above for GPU
+torch>=2.6.0                      # CPU build — see note above for GPU
 transformers>=4.44.2
 tokenizers>=0.19.1
 

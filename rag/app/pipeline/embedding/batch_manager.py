@@ -86,10 +86,8 @@ class BatchManager:
                 video_id=chunk_batch.video_id,
             )
             
-            # Wipe generated vectors arrays and invoke PyTorch CPU garbage collection natively 
+            # Release generated vectors list; full GC runs once per ChunkBatch in BGEEmbedder
             del vectors
-            import gc
-            gc.collect()
 
         return all_results
 
