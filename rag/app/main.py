@@ -69,11 +69,19 @@ def create_app() -> FastAPI:
     # ── Middleware ─────────────────────────────────────────────────────────────
     register_error_handlers(app)
 
+#     app.add_middleware(
+#     CORSMiddleware,
+#     allow_origins=["*"] if not settings.is_production else [],
+#     allow_methods=["GET", "POST"],
+#     allow_headers=["*"],
+# )
     app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"] if not settings.is_production else [],
-        allow_methods=["GET", "POST"],
-        allow_headers=["*"],
+    CORSMiddleware,
+    allow_origins=[
+        "https://replypilot-client.vercel.app"
+    ] if settings.is_production else ["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
     )
 
     # ── Routes ────────────────────────────────────────────────────────────────
