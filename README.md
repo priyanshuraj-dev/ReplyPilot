@@ -23,8 +23,8 @@
 
 - **🔐 Google OAuth 2.0** — Secure login with YouTube channel linking
 - **📥 Auto Comment Sync** — Periodically fetches new comments from all your videos every 30 minutes
-- **🤖 AI Intent Classification** — Custom fine-tuned model detects spam, praise, criticism, questions, and neutral comments; fast structural spam gate using Shannon entropy
-- **💬 Smart Reply Generation** — LLM-powered replies using Google Gemma-4-31B-it with 12 customizable tone templates
+- **🤖 AI Intent Classification** — Groq-hosted LLM classification (`openai/gpt-oss-20b`) detects spam, praise, criticism, questions, and neutral comments; fast structural spam gate using Shannon entropy
+- **💬 Smart Reply Generation** — LLM-powered replies via Groq (`openai/gpt-oss-20b`, with optional HuggingFace fallback) and 12 customizable tone templates
 - **🎭 Persona System** — Create multiple reply personas with custom bios and tones; AI-assisted persona analysis
 - **📹 RAG-Powered Context** — Video transcript indexing with semantic search; asynchronous BRPOP queue consumer for non-blocking ingest
 - **📊 Dashboard & Analytics** — Channel overview, video management, and comment insights
@@ -56,11 +56,11 @@ ReplyPilot uses a **microservices architecture** with 5 independent services:
 
 | Service | Description |
 |---------|-------------|
-| **Client** | React 18 + Vite frontend |
+| **Client** | React 19 + Vite frontend |
 | **Server** | Express.js API with Passport.js auth, Redis sessions, cron jobs |
-| **Worker** | Standalone BullMQ processor for classify, generate, and post-reply jobs |
-| **AI Service** | FastAPI microservice — multi-stage intent classification + LLM reply generation |
-| **RAG Service** | FastAPI microservice — 9-stage transcript ingest pipeline + semantic retrieval; async BRPOP queue consumer |
+| **Worker** | Standalone BullMQ processor for classify, generate, post-reply, and YouTube sync jobs (+ `/health` endpoint) |
+| **AI Service** | FastAPI microservice — SpamGatekeeper + language detection + Groq LLM intent classification & reply generation |
+| **RAG Service** | FastAPI microservice — 9-stage transcript ingest pipeline + semantic retrieval; separate async BRPOP queue consumer |
 
 > For a comprehensive deep-dive including data flow diagrams, RAG pipeline stages, classify pipeline architecture, and deployment setup, see [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
@@ -71,12 +71,12 @@ ReplyPilot uses a **microservices architecture** with 5 independent services:
 ```mermaid
 flowchart LR
     A["New Comment"] --> B["SpamGatekeeper<br/>(Shannon entropy check)"]
-    B -->|pass| C["ML Classifier<br/>(fine-tuned HuggingFace)"]
+    B -->|pass| C["Groq LLM Classifier<br/>(openai/gpt-oss-20b)"]
     C -->|generate| D["Fetch Persona"]
     D --> E["RAG Query<br/>(if transcript indexed)"]
-    E --> F["Gemma-4-31B-it<br/>LLM Generation"]
+    E --> F["Groq LLM Generation<br/>(openai/gpt-oss-20b)"]
     F --> G["Reply (pending_review)"]
-    G -->|user approves| H["Post to YouTube"]
+    G -->|user approves & publishes| H["Post to YouTube"]
 ```
 
 ---
@@ -85,20 +85,20 @@ flowchart LR
 
 | Layer | Technologies |
 |-------|-------------|
-| **Frontend** | React 18, Vite, React Router v6, Axios |
-| **Backend API** | Node.js, Express.js, Passport.js, Mongoose, Winston |
+| **Frontend** | React 19, Vite, React Router v7, Tailwind CSS v4, Axios |
+| **Backend API** | Node.js 22, Express.js 5, Passport.js, Mongoose, Winston |
 | **Background Jobs** | BullMQ (Redis-backed), node-cron |
-| **AI / NLP** | Python, FastAPI, HuggingFace Transformers, OpenAI SDK, Pydantic |
-| **LLM** | Google Gemma-4-31B-it (HuggingFace Inference API) |
-| **Embeddings** | BGE (BAAI General Embedding) via sentence-transformers |
+| **AI / NLP** | Python 3.11, FastAPI, OpenAI SDK (Groq API), Pydantic, langdetect |
+| **LLM** | Groq (`openai/gpt-oss-20b`, configurable via `CLASSIFIER_MODEL_NAME` / `LLM_MODEL_NAME`; optional HuggingFace fallback) |
+| **Embeddings** | BGE (`BAAI/bge-base-en-v1.5`, 768-dim) via sentence-transformers |
 | **Vector DB** | Pinecone |
 | **Primary DB** | MongoDB (Mongoose ODM) |
 | **Cache / Queue** | Redis (sessions, caching, token store, BullMQ, transcript store, RAG ingest queue) |
 | **Auth** | Google OAuth 2.0, express-session + connect-redis |
 | **Security** | Helmet, CORS, CSRF, AES-256-GCM encryption, Rate Limiting, Shannon entropy spam detection |
 | **External API** | YouTube Data API v3 |
-| **Infra** | Docker (client, server, RAG), Railway Nixpacks (AI Service) |
-| **Logging** | Winston (Node.js), loguru structured JSON (Python) |
+| **Infra** | Dockerfiles for client, server, worker, ai-service, and rag |
+| **Logging** | Winston (Node.js), structlog (`ai-service`), loguru (`rag`) |
 
 ---
 
@@ -106,12 +106,12 @@ flowchart LR
 
 ### Prerequisites
 
-- **Node.js** ≥ 18
-- **Python** ≥ 3.10
+- **Node.js** ≥ 22 (or ≥ 18)
+- **Python** ≥ 3.11
 - **MongoDB** (local or Atlas)
-- **Redis** (local or cloud)
+- **Redis** (local or cloud, with `noeviction` policy recommended)
 - **Google Cloud Console** project with YouTube Data API v3 and OAuth 2.0 credentials
-- **HuggingFace** API token (for LLM inference and private model access)
+- **Groq** API key (for intent classification and reply generation; optional `HF_TOKEN` fallback)
 - **Pinecone** account (for RAG vector storage)
 
 ### 1. Clone the Repository
@@ -137,15 +137,22 @@ Each service has its own `.env` file. Refer to the `.env.example` / `.env.sample
 | `SESSION_SECRET` | Express session secret (use a long random string) |
 | `CLIENT_URL` | Frontend URL (e.g., `http://localhost:5173`) |
 | `AI_SERVICE_URL` | AI service URL (e.g., `http://localhost:8000`) |
-| `YOUTUBE_API_KEY` | YouTube Data API key |
-| `ENCRYPTION_KEY` | 32-byte hex key for AES-256-GCM token encryption |
+| `YOUTUBE_API_KEY` | YouTube Data API key (optional for authenticated flows) |
+| `TOKEN_ENCRYPTION_KEY` | 32+ char key for AES-256-GCM token encryption |
+| `REDIS_BULL_PREFIX` | BullMQ Redis key prefix (e.g., `replypilot`) |
 
 #### `worker/.env`
 
 | Variable | Description |
 |----------|-------------|
 | `MONGODB_URI` | Shared MongoDB connection |
-| `REDIS_URL` | Shared Redis connection |
+| `REDIS_URL` | Shared Redis host or connection string |
+| `REDIS_BULL_PREFIX` | Must match `server/.env` |
+| `TOKEN_ENCRYPTION_KEY` | Must match `server/.env` |
+| `GOOGLE_CLIENT_ID` | Google OAuth 2.0 client ID |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth 2.0 client secret |
+| `GOOGLE_REDIRECT_URI` | OAuth callback URL |
+| `SESSION_SECRET` | Shared session secret |
 | `AI_SERVICE_URL` | AI service base URL |
 | `RAG_SERVICE_URL` | RAG service base URL |
 
@@ -153,17 +160,20 @@ Each service has its own `.env` file. Refer to the `.env.example` / `.env.sample
 
 | Variable | Description |
 |----------|-------------|
-| `HF_TOKEN` | HuggingFace API token |
+| `GROQ_API_KEY` | Groq API key (used for classification & generation) |
+| `CLASSIFIER_MODEL_NAME` | Groq model for classification (default `openai/gpt-oss-20b`) |
+| `LLM_MODEL_NAME` | Groq model for reply generation |
 | `RAG_SERVICE_URL` | RAG service base URL |
-| `MODEL_REPO_ID` | HuggingFace repo for the fine-tuned classifier |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_USE_TLS` | Redis connection for spam gatekeeper |
+| `HF_TOKEN` | Optional HuggingFace API token fallback for generation |
 
 #### `rag/.env`
 
 | Variable | Description |
 |----------|-------------|
-| `REDIS_URL` | Redis connection string |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_USE_TLS` | Redis connection settings |
 | `PINECONE_API_KEY` | Pinecone API key |
-| `PINECONE_INDEX_NAME` | Pinecone index name for transcript vectors |
+| `PINECONE_INDEX_NAME` | Pinecone index name (default `yt-rag`) |
 
 ### 3. Install & Run Each Service
 
@@ -201,7 +211,7 @@ pip install -r requirements.txt
 uvicorn app.main:app --port 8000 --reload
 ```
 
-#### RAG Service (FastAPI + Queue Consumer)
+#### RAG Service (FastAPI + Separate Queue Consumer)
 
 ```bash
 cd rag
@@ -211,7 +221,12 @@ pip install -r requirements.txt
 uvicorn app.main:app --port 8001 --reload
 ```
 
-> The RAG Service automatically starts the `QueueConsumer` (Redis BRPOP) on startup to process transcript ingest jobs asynchronously.
+In a separate terminal (with the same venv activated), start the transcript ingestion consumer:
+
+```bash
+cd rag
+python -m app.worker.queue_consumer
+```
 
 ---
 
@@ -243,34 +258,33 @@ ReplyPilot/
 │       └── utils/              # Crypto, logger, YouTube helpers
 │
 ├── worker/                     # BullMQ Background Worker
-│   ├── main.js                 # Entry point + shutdown handlers
+│   ├── main.js                 # Entry point + /health server + shutdown handlers
+│   ├── Dockerfile              # Production worker container
 │   ├── config/                 # DB, Redis, env config
 │   ├── models/                 # Shared Mongoose models
 │   ├── tasks/                  # classify, generate, postReply, youtubeSync, scheduler
 │   └── utils/                  # HTTP client, logger, YouTube helpers
 │
-├── ai-service/                 # Python AI Microservice (Deploy: Railway Nixpacks)
+├── ai-service/                 # Python AI Microservice
 │   ├── app/
-│   │   ├── api/v1/             # Endpoints: classify, classify/batch, generate, generate/batch
-│   │   ├── services/           # classify_service (SpamGatekeeper → ML → routing), generate, rag_client
-│   │   ├── core/               # Pydantic Settings, loguru JSON logger
-│   │   ├── model_files/        # Local fine-tuned intent classifier weights
-│   │   ├── models/             # PyTorch models / training notebooks
+│   │   ├── api/v1/             # Endpoints: classify, classify_batch, generate, generate_batch
+│   │   ├── services/           # classify_service (SpamGatekeeper → langdetect → Groq), generate, rag_client
+│   │   ├── core/               # Pydantic Settings, structlog logger
 │   │   ├── prompts/            # 12 tone templates + non_english_guard.txt
 │   │   ├── schemas/            # Pydantic request/response models
-│   │   └── main.py             # FastAPI app factory + lifespan
-│   ├── nixpacks.toml           # Nixpacks build config (CPU-only PyTorch)
-│   └── requirements.txt        # Locked dependencies
+│   │   └── main.py             # FastAPI app factory + /health
+│   ├── Dockerfile              # Lightweight production container (no local PyTorch)
+│   └── requirements.txt        # Python dependencies
 │
-├── rag/                        # Python RAG Microservice (Deploy: Railway Docker)
+├── rag/                        # Python RAG Microservice
 │   ├── app/
-│   │   ├── api/                # Routes (ingest, query, health/liveness + health/ready)
+│   │   ├── api/                # Routes (ingest, query, health + health/ready)
 │   │   ├── pipeline/           # 9-stage ingest: IndexGuard → reader → cleaner → chunker → context → BGEEmbedder → payload → PineconeVectorStore → mark
 │   │   ├── retrieval/          # query_embedder, searcher, reranker
 │   │   ├── services/           # IngestOrchestrator, query service
 │   │   ├── worker/             # QueueConsumer (Redis BRPOP, stall recovery, exponential backoff)
 │   │   ├── core/               # loguru logger, Pydantic settings, exception hierarchy
-│   │   └── main.py             # FastAPI app factory + lifespan (starts QueueConsumer)
+│   │   └── main.py             # FastAPI app factory + lifespan
 │   ├── Dockerfile
 │   ├── requirements.txt
 │   └── scripts/                # benchmark_embedding.py, seed_redis.py
@@ -288,7 +302,7 @@ ReplyPilot/
 
 1. **User logs in** via Google OAuth → YouTube channel is linked
 2. **Comments sync** automatically every 30 minutes via cron job
-3. **Classification worker** picks up new comments → `SpamGatekeeper` (Shannon entropy fast check) → fine-tuned ML model classifies intent (spam / praise / criticism / question / neutral)
+3. **Classification worker** picks up new comments → `SpamGatekeeper` (Shannon entropy fast check) → `langdetect` → Groq LLM (`openai/gpt-oss-20b`) classifies English comments (spam / praise / criticism / question / neutral)
 4. **Generation worker** drafts AI-powered replies using the user's selected persona + optional RAG context from indexed video transcript
 5. **User reviews** replies on the dashboard → approves, edits, or rejects
 6. **Post-reply worker** publishes approved replies directly to YouTube (with idempotency safeguards)
@@ -305,17 +319,19 @@ ReplyPilot/
 | `/api/auth/google` | GET | Initiate Google OAuth login |
 | `/api/auth/google/callback` | GET | OAuth callback handler |
 | `/api/auth/logout` | POST | Logout and destroy session |
-| `/api/channel/sync` | POST | Sync channel info from YouTube |
+| `/api/channel` | GET | Fetch/sync channel info from YouTube |
 | `/api/channel/videos` | GET | List synced videos |
 | `/api/channel/videos/:videoId/comments` | GET | Fetch comments for a video |
+| `/api/channel/videos/:videoId/comments/sync` | POST | Sync comments for a video |
 | `/api/comments` | GET | List/filter all comments |
 | `/api/comments/:id/intent` | PATCH | Manually update comment intent |
 | `/api/personas` | GET/POST | List / create reply personas |
 | `/api/personas/:id` | GET/PUT/DELETE | CRUD on a single persona |
-| `/api/batch/classify` | POST | Bulk classify comments |
-| `/api/batch/generate` | POST | Bulk generate replies |
+| `/api/batch` | POST | Bulk enqueue comments for classify → generate |
+| `/api/batch/:jobId` | GET | Check batch job status |
 | `/api/replies` | GET | List generated replies |
-| `/api/replies/:id/approve` | POST | Approve and enqueue for publishing |
+| `/api/replies/:replyId/approve` | PUT | Approve a reply |
+| `/api/replies/:replyId/publish` | PUT | Queue an approved reply for YouTube publishing |
 | `/api/replies/:id` | DELETE | Delete a reply |
 | `/health` | GET | Service liveness probe |
 
@@ -324,9 +340,10 @@ ReplyPilot/
 | Route | Method | Description |
 |-------|--------|-------------|
 | `/api/v1/classify` | POST | Classify single comment intent |
-| `/api/v1/classify/batch` | POST | Batch classify comments |
+| `/api/v1/classify_batch` | POST | Batch classify comments |
 | `/api/v1/generate` | POST | Generate a single reply |
-| `/api/v1/generate/batch` | POST | Batch generate replies |
+| `/api/v1/generate_batch` | POST | Batch generate replies |
+| `/health` | GET | Service & Groq readiness check |
 
 ### RAG Service (FastAPI — Port 8001)
 
